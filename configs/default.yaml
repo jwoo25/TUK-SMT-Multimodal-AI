@@ -65,3 +65,13 @@ augmentation:
   sensor_scale_p: 0.5
   sensor_scale_min: 0.95         # 진폭 스케일링 -5%
   sensor_scale_max: 1.05         # 진폭 스케일링 +5%
+
+# Phase 2/4 RAG 지식 베이스 및 SOP 리포트 설정
+rag:
+  knowledge_base_dir: "knowledge_base"
+  index_path: "outputs/rag_index.json"
+  top_k: 3
+  min_similarity: 0.15
+  max_chunk_chars: 2200
+  overlap_chars: 200
+  use_llm: false                 # true 시 GEMINI_API_KEY/OPENAI_API_KEY 설정 환경에서만 선택적 LLM 요약
