@@ -469,13 +469,54 @@ def run_epoch(
     }
 
 
+def _build_ascii_cm_labels(
+    class_names: Sequence[str],
+    class_map: Optional[Dict[str, Any]] = None,
+) -> List[str]:
+    """Build ASCII-safe English/ID labels for Matplotlib confusion matrix rendering.
+
+    Prevents missing-glyph warnings on Linux/Colab default fonts (DejaVu Sans) when
+    multiclass ``class_map.json`` contains Korean category names.
+    """
+    idx_to_cid = (class_map or {}).get("idx_to_category_id", {})
+    defect_cids = {int(c) for c in (class_map or {}).get("defect_category_ids", [])}
+    normal_cids = {int(c) for c in (class_map or {}).get("normal_category_ids", [])}
+
+    labels: List[str] = []
+    for idx, raw_name in enumerate(class_names):
+        name = str(raw_name).strip()
+        if name and name.isascii():
+            labels.append(name if len(name) <= 18 else f"{name[:15]}...")
+            continue
+
+        raw_cid = idx_to_cid.get(str(idx))
+        if raw_cid is not None:
+            cid_int = int(raw_cid)
+            if cid_int in defect_cids or "불량" in name:
+                tag = "DEF"
+            elif cid_int in normal_cids or "정상" in name:
+                tag = "NOR"
+            else:
+                tag = "ID"
+            labels.append(f"C{idx} ({tag}#{cid_int})")
+        else:
+            if "불량" in name:
+                labels.append(f"Class {idx} (DEF)")
+            elif "정상" in name:
+                labels.append(f"Class {idx} (NOR)")
+            else:
+                labels.append(f"Class {idx}")
+    return labels
+
+
 def save_confusion_matrix_plot(
     cm: Sequence[Sequence[int]],
     class_names: Sequence[str],
     save_path: str | Path,
     title: str = "Confusion Matrix",
+    class_map: Optional[Dict[str, Any]] = None,
 ) -> Path:
-    """Save a readable confusion matrix PNG using headless Matplotlib (no seaborn required)."""
+    """Save a readable ASCII-safe confusion matrix PNG using headless Matplotlib."""
     out_path = Path(save_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -487,17 +528,18 @@ def save_confusion_matrix_plot(
     im = ax.imshow(cm_arr, interpolation="nearest", cmap="Blues")
     fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
 
-    # Use concise ASCII-safe tick labels if class_names is very large
-    tick_labels = [
-        name if len(name) <= 18 else f"{name[:15]}..."
-        for name in class_names
-    ]
+    # Guarantee ASCII-only tick labels & title for DejaVu Sans compatibility on Linux/Colab
+    tick_labels = _build_ascii_cm_labels(class_names, class_map=class_map)
+    safe_title = title if str(title).isascii() else str(title).encode("ascii", "ignore").decode("ascii").strip()
+    if not safe_title:
+        safe_title = "Confusion Matrix"
+
     ax.set(
         xticks=np.arange(n_classes),
         yticks=np.arange(n_classes),
         xticklabels=tick_labels,
         yticklabels=tick_labels,
-        title=title,
+        title=safe_title,
         ylabel="Actual",
         xlabel="Predicted",
     )
@@ -1123,6 +1165,7 @@ def run_training(
             class_names=class_names,
             save_path=exp_dir / "confusion_matrix.png",
             title=f"{exp_name} - Sealed Test Confusion Matrix",
+            class_map=class_map,
         )
 
         eval_report: Dict[str, Any] = {
