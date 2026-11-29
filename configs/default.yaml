@@ -1,0 +1,50 @@
+# =====================================================================
+# TUK-SMT-Multimodal-AI Default Configuration
+# GEMINI.md 규칙 준수: 경로 및 하이퍼파라미터 외부화 (절대 경로 하드코딩 금지)
+# =====================================================================
+
+exp_name: "smt_multimodal_exp"
+
+paths:
+  data_dir: "data/smt_data"
+  output_dir: "outputs"
+  class_map_path: "configs/class_map.json"
+
+data:
+  task: "binary"                 # "binary" | "multiclass"
+  val_ratio: 0.2                 # 원본 Training(41,085) -> Train(32,868) / Val(8,217)
+  image_size: 224
+  sensor_seq_len: 5              # 5초 시계열 길이 T
+  sensor_features:
+    - "temperature"
+    - "humidity"
+    - "vibration"
+    - "acceleration"
+    - "noise"
+  imagenet_mean: [0.485, 0.456, 0.406]
+  imagenet_std: [0.229, 0.224, 0.225]
+  num_workers: 4
+  parse_workers: 8
+
+train:
+  seed: 42
+  batch_size: 128
+  epochs: 10
+  lr: 3.0e-4
+  weight_decay: 1.0e-4
+  use_aug: false                 # --use_aug CLI 플래그로 On/Off 제어
+
+# SMT 도메인 특화 온라인 확률적 증강 설정 (Train 셋 전용)
+# 금지 증강: Hue/Saturation 왜곡, 과도한 랜덤 크롭, 시계열 시간축 셔플(Time Shuffle)
+augmentation:
+  hflip_p: 0.5
+  vflip_p: 0.5
+  right_angle_rot: true          # 0 / 90 / 180 / 270도 직각 회전
+  color_jitter_p: 0.5
+  brightness: 0.1                # 미세 밝기 변화 (±10%)
+  contrast: 0.1                  # 미세 대비 변화 (±10%)
+  sensor_noise_p: 0.5
+  sensor_noise_std: 0.02         # 가우시안 노이즈 σ=0.02
+  sensor_scale_p: 0.5
+  sensor_scale_min: 0.95         # 진폭 스케일링 -5%
+  sensor_scale_max: 1.05         # 진폭 스케일링 +5%
