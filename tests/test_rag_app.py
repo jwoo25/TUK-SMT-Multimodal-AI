@@ -292,6 +292,16 @@ def test_unknown_query_blocks_hallucination() -> None:
     assert len(report["sop_actions"]) == 0
     assert len(report["retrieved_chunks"]) == 0
 
+    # Case C: Normal category containing substring '불량' (category_id=6 '정상_납형성불량') must route as normal
+    assert sop_mod._is_normal_label("정상_납형성불량") is True
+    assert sop_mod._is_normal_label("불량_납형성불량") is False
+    assert sop_mod._is_normal_label("Normal (0)") is True
+    assert sop_mod._is_normal_label("Defect (1)") is False
+    solder_normal_xai = json.loads(json.dumps(normal_demo["xai_summary"]))
+    solder_normal_xai["prediction"]["pred_label"] = "정상_납형성불량"
+    q_info = sop_mod._build_queries_from_xai(solder_normal_xai)
+    assert q_info["primary_kind"] == "normal"
+
 
 # =====================================================================
 # 5. Streamlit Dashboard Helper Integration & CLI Dry-Run Tests

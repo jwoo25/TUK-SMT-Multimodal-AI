@@ -167,10 +167,13 @@ def analyze_gate_weights(gates: Optional[Dict[str, Any]]) -> Dict[str, Any]:
 
 
 def _is_normal_label(pred_label: str) -> bool:
-    low = pred_label.strip().lower()
-    if "불량" in pred_label or "defect" in low:
+    cleaned = pred_label.strip()
+    low = cleaned.lower()
+    if cleaned.startswith("정상") or low.startswith("normal"):
+        return True
+    if cleaned.startswith("불량") or low.startswith("defect"):
         return False
-    return ("정상" in pred_label) or low.startswith("normal")
+    return False
 
 
 def _is_generic_binary_defect(pred_label: str) -> bool:

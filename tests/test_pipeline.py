@@ -38,10 +38,13 @@ from src.data.dataset import (
 )
 from src.data.indexing import (
     SENSOR_FEATURES,
+    is_defect_category,
+    is_defect_category_name,
     load_and_split_metadata,
     load_scaler_stats,
     load_yaml_config,
     normalize_sample_id,
+    parse_single_json,
     seed_everything,
     verify_no_leakage,
 )
@@ -378,6 +381,198 @@ def test_inspect_classes_outputs_csv_and_class_map(tmp_path: Path) -> None:
     assert class_map["summary"]["multi_bbox_samples"] > 0
     assert class_map["summary"]["multi_bbox_ratio_pct"] > 0.0
     assert class_map["summary"]["mixed_normal_defect_samples"] > 0
+
+
+def test_normal_defect_classification_solder_forming_normal(tmp_path: Path) -> None:
+    """Regression test: category_id=6 '정상_납형성불량' contains '불량' but MUST be classified as normal."""
+    base_types = [
+        "미납",
+        "납부족",
+        "납쇼트",
+        "납볼",
+        "납좌표밀림",
+        "납형성불량",  # category_id=6 (normal) / category_id=22 (defect)
+        "냉납",
+        "밀림",
+        "쇼트",
+        "오삽",
+        "미삽",
+        "역삽",
+        "뒤집힘",
+        "일어섬",
+        "납금감/핀홀",
+        "납고드름",
+    ]
+    full_32_categories = [
+        {"id": i + 1, "name": f"정상_{t}"} for i, t in enumerate(base_types)
+    ] + [
+        {"id": i + 17, "name": f"불량_{t}"} for i, t in enumerate(base_types)
+    ]
+
+    # 1) Direct prefix-based helper & ID fallback checks
+    assert is_defect_category_name("정상_납형성불량") is False
+    assert is_defect_category_name("  정상_납형성불량  ") is False
+    assert is_defect_category_name("불량_납형성불량") is True
+    assert is_defect_category_name("Normal (0)") is False
+    assert is_defect_category_name("normal_solder_defect") is False
+    assert is_defect_category_name("Defect (1)") is True
+    assert is_defect_category_name("category_6") is None
+    assert is_defect_category_name("") is None
+
+    assert is_defect_category(6, "정상_납형성불량") is False
+    assert is_defect_category(22, "불량_납형성불량") is True
+    assert is_defect_category(6, "") is False
+    assert is_defect_category(6, "category_6") is False
+    assert is_defect_category(17, "") is True
+    assert is_defect_category(17, "category_17") is True
+
+    for cat in full_32_categories:
+        expected_defect = cat["id"] >= 17
+        assert is_defect_category(cat["id"], cat["name"]) is expected_defect, (
+            f"Misclassified category_id={cat['id']} ({cat['name']})"
+        )
+
+    # 2) dataset.py resolve_representative_category_id without precomputed 'is_defect'
+    # 정상_납형성불량 (id=6) must NOT hijack Priority 1 (Defect-First) over normal id=1
+    anns_all_normal = [
+        {"category_id": 1, "category_name": "정상_미납", "area": 120.0},
+        {"category_id": 1, "category_name": "정상_미납", "area": 120.0},
+        {"category_id": 6, "category_name": "정상_납형성불량", "area": 100.0},
+    ]
+    assert resolve_representative_category_id(anns_all_normal) == 1
+
+    # Real defect (id=18) MUST beat 정상_납형성불량 (id=6) even with smaller area/count
+    anns_normal6_and_defect18 = [
+        {"category_id": 6, "category_name": "정상_납형성불량", "area": 900.0},
+        {"category_id": 6, "category_name": "정상_납형성불량", "area": 900.0},
+        {"category_id": 18, "category_name": "불량_납부족", "area": 20.0},
+    ]
+    assert resolve_representative_category_id(anns_normal6_and_defect18) == 18
+
+    # Real defect 불량_납형성불량 (id=22) MUST beat 정상_납형성불량 (id=6)
+    anns_normal6_and_defect22 = [
+        {"category_id": 6, "category_name": "정상_납형성불량", "area": 800.0},
+        {"category_id": 22, "category_name": "불량_납형성불량", "area": 40.0},
+    ]
+    assert resolve_representative_category_id(anns_normal6_and_defect22) == 22
+
+    # 3) End-to-end inspect_classes.py & indexing.py across all 32 AI-Hub categories (16 normal / 16 defect)
+    rng = np.random.default_rng(123)
+    ds_root = tmp_path / "smt_32cls"
+    train_img_dir = ds_root / "Training" / "01.원천데이터"
+    train_lbl_dir = ds_root / "Training" / "02.라벨링데이터"
+    val_img_dir = ds_root / "Validation" / "01.원천데이터"
+    val_lbl_dir = ds_root / "Validation" / "02.라벨링데이터"
+
+    for split_idx, (img_dir, lbl_dir, tag) in enumerate(
+        [(train_img_dir, train_lbl_dir, "A"), (val_img_dir, val_lbl_dir, "B")]
+    ):
+        for cat in full_32_categories:
+            cid = cat["id"]
+            is_def = cid >= 17
+            prefix = f"PR_{'DEF' if is_def else 'NOR'}_NB_{tag}_20250902-155347"
+            img_path = img_dir / f"{prefix}_{cid:05d}.jpg"
+            json_path = lbl_dir / f"{prefix}_{cid:05d}.json"
+            img_path.parent.mkdir(parents=True, exist_ok=True)
+            json_path.parent.mkdir(parents=True, exist_ok=True)
+
+            arr = rng.integers(0, 256, size=(32, 32, 3), dtype=np.uint8)
+            Image.fromarray(arr, mode="RGB").save(img_path, format="JPEG")
+            payload = {
+                "categories": full_32_categories,
+                "images": [{"id": 1, "width": 32, "height": 32, "file_name": img_path.name}],
+                "annotations": [{"id": 1, "category_id": cid, "area": 100.0, "bbox": [2, 2, 10, 10]}],
+                "sensor_data": [
+                    {
+                        "image_id": 1,
+                        "sensor_sequence": _make_sensor_sequence(base_offset=float(split_idx), defect_flag=int(is_def)),
+                    }
+                ],
+            }
+            json_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+    csv_path = tmp_path / "outputs_32cls" / "class_distribution.csv"
+    map_path = tmp_path / "configs_32cls" / "class_map.json"
+    df, class_map = inspect_class_distribution(
+        data_dir=ds_root,
+        output_csv=csv_path,
+        class_map_path=map_path,
+        max_workers=4,
+        show_progress=False,
+    )
+
+    assert class_map["num_classes"] == 32
+    assert class_map["num_normal_classes"] == 16
+    assert class_map["num_defect_classes"] == 16
+    assert class_map["normal_category_ids"] == list(range(1, 17))
+    assert class_map["defect_category_ids"] == list(range(17, 33))
+    assert 6 in class_map["normal_category_ids"]
+    assert 6 not in class_map["defect_category_ids"]
+    assert 22 in class_map["defect_category_ids"]
+
+    row_6 = df[df["category_id"] == 6].iloc[0]
+    assert row_6["category_name"] == "정상_납형성불량"
+    assert row_6["status"] == "normal"
+    row_22 = df[df["category_id"] == 22].iloc[0]
+    assert row_22["category_name"] == "불량_납형성불량"
+    assert row_22["status"] == "defect"
+
+    # Verify indexing.py binary labels for category_id=6 (normal -> 0) and category_id=22 (defect -> 1)
+    bundle = load_and_split_metadata(
+        data_dir=ds_root,
+        seed=42,
+        val_ratio=0.25,
+        sensor_seq_len=5,
+        max_workers=4,
+        show_progress=False,
+    )
+    all_recs = bundle.train_records + bundle.val_records + bundle.test_records
+    recs_cid6 = [r for r in all_recs if r["annotations"][0]["category_id"] == 6]
+    recs_cid22 = [r for r in all_recs if r["annotations"][0]["category_id"] == 22]
+    assert len(recs_cid6) == 2 and all(r["binary_label"] == 0 and not r["annotations"][0]["is_defect"] for r in recs_cid6)
+    assert len(recs_cid22) == 2 and all(r["binary_label"] == 1 and r["annotations"][0]["is_defect"] for r in recs_cid22)
+
+    # 4) parse_single_json fallback when annotations are empty under a '정상_납형성불량' folder
+    fb_normal_img = tmp_path / "fallback" / "정상_납형성불량" / "sample_0001.jpg"
+    fb_normal_json = tmp_path / "fallback" / "정상_납형성불량" / "sample_0001.json"
+    fb_defect_img = tmp_path / "fallback" / "불량_납형성불량" / "sample_0002.jpg"
+    fb_defect_json = tmp_path / "fallback" / "불량_납형성불량" / "sample_0002.json"
+    for p_img, p_json in [(fb_normal_img, fb_normal_json), (fb_defect_img, fb_defect_json)]:
+        p_img.parent.mkdir(parents=True, exist_ok=True)
+        Image.fromarray(np.zeros((16, 16, 3), dtype=np.uint8)).save(p_img, format="JPEG")
+        p_json.write_text(
+            json.dumps({"images": [{"file_name": p_img.name}], "annotations": [], "sensor_data": []}),
+            encoding="utf-8",
+        )
+    exact_map = {"sample_0001": str(fb_normal_img), "sample_0002": str(fb_defect_img)}
+    norm_map = {normalize_sample_id(k): v for k, v in exact_map.items()}
+    rec_fb_normal = parse_single_json(str(fb_normal_json), exact_map, norm_map)
+    rec_fb_defect = parse_single_json(str(fb_defect_json), exact_map, norm_map)
+    assert rec_fb_normal is not None and rec_fb_normal["binary_label"] == 0
+    assert rec_fb_defect is not None and rec_fb_defect["binary_label"] == 1
+
+    # 5) Verify evaluate.py & train.py helpers also treat '정상_납형성불량' as normal
+    import evaluate as eval_mod
+    import train as train_mod
+
+    class_names_32 = [class_map["idx_to_name"][str(i)] for i in range(32)]
+    defect_indices_with_map = eval_mod._resolve_defect_class_indices(
+        task="multiclass", num_classes=32, class_names=class_names_32, class_map=class_map
+    )
+    defect_indices_name_only = eval_mod._resolve_defect_class_indices(
+        task="multiclass", num_classes=32, class_names=class_names_32, class_map=None
+    )
+    assert defect_indices_with_map == set(range(16, 32))
+    assert defect_indices_name_only == set(range(16, 32))
+    assert 5 not in defect_indices_with_map  # idx 5 -> category_id=6 ('정상_납형성불량')
+    assert 5 not in defect_indices_name_only
+
+    cm_labels_with_map = train_mod._build_ascii_cm_labels(class_names_32, class_map=class_map)
+    cm_labels_name_only = train_mod._build_ascii_cm_labels(class_names_32, class_map=None)
+    assert cm_labels_with_map[5] == "C5 (NOR#6)"
+    assert cm_labels_with_map[21] == "C21 (DEF#22)"
+    assert cm_labels_name_only[5] == "Class 5 (NOR)"
+    assert cm_labels_name_only[21] == "Class 21 (DEF)"
 
 
 # =====================================================================

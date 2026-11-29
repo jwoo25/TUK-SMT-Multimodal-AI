@@ -11,6 +11,7 @@ _EXPORTS = {
     "EXPECTED_FULL_COUNTS": "src.data.indexing",
     "DataSplitBundle": "src.data.indexing",
     "normalize_sample_id": "src.data.indexing",
+    "is_defect_category_name": "src.data.indexing",
     "is_defect_category": "src.data.indexing",
     "fit_sensor_scaler": "src.data.indexing",
     "save_scaler_stats": "src.data.indexing",

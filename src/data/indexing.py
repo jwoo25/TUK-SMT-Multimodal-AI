@@ -95,15 +95,35 @@ def normalize_sample_id(name: str) -> str:
     return "_".join(norm_parts)
 
 
+def is_defect_category_name(category_name: str) -> Optional[bool]:
+    """Classify a category/label name as defect (``True``), normal (``False``), or unknown (``None``).
+
+    Prefix matching is strictly used instead of substring checks because normal AI-Hub SMT
+    categories such as ``정상_납형성불량`` (``category_id=6``) contain ``"불량"`` in their
+    defect-type suffix while still representing normal samples.
+    """
+    cleaned = str(category_name).strip()
+    if not cleaned:
+        return None
+    lowered = cleaned.lower()
+    if cleaned.startswith("정상") or lowered.startswith("normal"):
+        return False
+    if cleaned.startswith("불량") or lowered.startswith("defect"):
+        return True
+    return None
+
+
 def is_defect_category(category_id: int, category_name: str = "") -> bool:
-    """Determine whether a category represents a defect (불량) or normal (정상)."""
-    if category_name:
-        lowered = category_name.lower()
-        if "불량" in category_name or "defect" in lowered:
-            return True
-        if "정상" in category_name or "normal" in lowered:
-            return False
-    # Fallback matching notebook convention when category name is absent
+    """Determine whether a category represents a defect (불량) or normal (정상).
+
+    Checks category name prefixes first (``정상``/``normal`` -> ``False``,
+    ``불량``/``defect`` -> ``True``) so names like ``정상_납형성불량`` are never
+    misclassified as defects, then falls back to ``int(category_id) >= 17``.
+    """
+    by_name = is_defect_category_name(category_name)
+    if by_name is not None:
+        return by_name
+    # Fallback matching AI-Hub convention when category name has no normal/defect prefix (1~16 normal, 17+ defect)
     return int(category_id) >= 17
 
 
@@ -243,8 +263,20 @@ def parse_single_json(
     if found_valid:
         binary_label = 1 if is_defect else 0
     else:
-        # Fallback when annotations are missing
-        binary_label = 1 if ("_DEF_" in json_stem.upper() or "불량" in json_path) else 0
+        # Fallback when annotations are missing: avoid naive `"불량" in json_path`
+        # so paths such as `.../정상_납형성불량/...` are not misclassified as defects.
+        stem_upper = json_stem.upper()
+        if "_DEF_" in stem_upper:
+            binary_label = 1
+        elif "_NOR_" in stem_upper:
+            binary_label = 0
+        else:
+            binary_label = 0
+            for part in reversed(Path(json_path).parts):
+                part_flag = is_defect_category_name(Path(part).stem)
+                if part_flag is not None:
+                    binary_label = 1 if part_flag else 0
+                    break
 
     # 2) Parse sensor_sequence into channels-first shape (C=5, T) with None/missing defense
     num_channels = len(sensor_features)

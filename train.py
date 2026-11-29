@@ -62,6 +62,8 @@ from src.data.indexing import (
     SENSOR_FEATURES,
     DataSplitBundle,
     fit_sensor_scaler,
+    is_defect_category,
+    is_defect_category_name,
     load_and_split_metadata,
     load_yaml_config,
     save_scaler_stats,
@@ -492,17 +494,18 @@ def _build_ascii_cm_labels(
         raw_cid = idx_to_cid.get(str(idx))
         if raw_cid is not None:
             cid_int = int(raw_cid)
-            if cid_int in defect_cids or "불량" in name:
-                tag = "DEF"
-            elif cid_int in normal_cids or "정상" in name:
+            if cid_int in normal_cids and cid_int not in defect_cids:
                 tag = "NOR"
+            elif cid_int in defect_cids:
+                tag = "DEF"
             else:
-                tag = "ID"
+                tag = "DEF" if is_defect_category(cid_int, name) else "NOR"
             labels.append(f"C{idx} ({tag}#{cid_int})")
         else:
-            if "불량" in name:
+            by_name = is_defect_category_name(name)
+            if by_name is True:
                 labels.append(f"Class {idx} (DEF)")
-            elif "정상" in name:
+            elif by_name is False:
                 labels.append(f"Class {idx} (NOR)")
             else:
                 labels.append(f"Class {idx}")
