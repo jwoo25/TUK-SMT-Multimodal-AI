@@ -26,12 +26,29 @@ data:
   num_workers: 4
   parse_workers: 8
 
+model:
+  vision_backbone: "resnet50"    # "resnet50" | "efficientnet_b0" | "convnext_tiny" | "mobilenet_v3_small"
+  sensor_backbone: "1d_cnn"      # "1d_cnn" | "bi_lstm" | "transformer"
+  fusion_mode: "gated"           # "vision_only" | "sensor_only" | "concat" | "gated"
+  vision_out_dim: 256
+  sensor_out_dim: 128
+  dropout: 0.3
+  pretrained: true
+  use_timm: false
+
+loss:
+  name: "ce"                     # "ce" | "focal"
+  focal_gamma: 2.0
+  focal_alpha: null              # null | float | "auto" | list[float]
+
 train:
   seed: 42
   batch_size: 128
   epochs: 10
   lr: 3.0e-4
   weight_decay: 1.0e-4
+  train_ratio: 1.0               # 저자원/Few-shot 층화 서브샘플링 비율 (예: 0.05, 0.10, 0.25, 1.0)
+  amp: true                      # CUDA 환경에서 AMP(torch.cuda.amp) 자동 활성화
   use_aug: false                 # --use_aug CLI 플래그로 On/Off 제어
 
 # SMT 도메인 특화 온라인 확률적 증강 설정 (Train 셋 전용)
