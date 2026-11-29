@@ -73,6 +73,7 @@ from src.data.indexing import (
     DEFAULT_SENSOR_SEQ_LEN,
     SENSOR_FEATURES,
     is_defect_category,
+    is_defect_category_name,
     load_scaler_stats,
     seed_everything,
 )
@@ -217,20 +218,23 @@ def _resolve_defect_class_indices(
     defect_indices: Set[int] = set()
     if class_map is not None:
         defect_cids = {int(c) for c in class_map.get("defect_category_ids", [])}
+        normal_cids = {int(c) for c in class_map.get("normal_category_ids", [])}
         idx_to_cid = class_map.get("idx_to_category_id", {})
         idx_to_name = class_map.get("idx_to_name", {})
         for idx in range(num_classes):
             raw_cid = idx_to_cid.get(str(idx))
             cname = str(idx_to_name.get(str(idx), class_names[idx] if idx < len(class_names) else ""))
-            if raw_cid is not None and int(raw_cid) in defect_cids:
-                defect_indices.add(idx)
-            elif raw_cid is not None and is_defect_category(int(raw_cid), cname):
-                defect_indices.add(idx)
-            elif "불량" in cname or "defect" in cname.lower():
+            if raw_cid is not None:
+                cid_int = int(raw_cid)
+                if cid_int in normal_cids and cid_int not in defect_cids:
+                    continue
+                if cid_int in defect_cids or is_defect_category(cid_int, cname):
+                    defect_indices.add(idx)
+            elif is_defect_category_name(cname) is True:
                 defect_indices.add(idx)
     else:
         for idx, cname in enumerate(class_names):
-            if "불량" in str(cname) or "defect" in str(cname).lower():
+            if is_defect_category_name(str(cname)) is True:
                 defect_indices.add(idx)
     return defect_indices
 

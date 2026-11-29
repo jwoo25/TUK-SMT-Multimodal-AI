@@ -925,7 +925,12 @@ def render_streamlit_app() -> None:
                         orig_img=orig_img,
                         peak_xy_norm=[0.5, 0.5],
                     )
-                    pred_cls = 0 if manual_pred_label.startswith("Normal") else 1
+                    cleaned_manual = manual_pred_label.strip()
+                    pred_cls = (
+                        0
+                        if (cleaned_manual.startswith("정상") or cleaned_manual.lower().startswith("normal"))
+                        else 1
+                    )
                     xai_summary = {
                         "sample_id": sample_stem,
                         "prediction": {
