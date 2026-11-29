@@ -221,3 +221,30 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# =====================================================================
+# TUK-SMT-Multimodal-AI Project Rules (GEMINI.md)
+# =====================================================================
+# Raw datasets & images (allow summary plots under outputs/**/*.png)
+data/
+*.jpg
+*.jpeg
+*.JPG
+*.JPEG
+*.png
+!outputs/
+!outputs/**/
+!outputs/**/*.png
+
+# Serialized data, arrays & model weights
+*.pkl
+*.parquet
+*.npy
+*.pt
+*.pth
+*.onnx
+
+# Vector DB / RAG indices
+chroma_db/
+faiss_index/
+
