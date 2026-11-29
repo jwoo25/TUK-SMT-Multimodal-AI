@@ -226,7 +226,7 @@ __marimo__/
 # TUK-SMT-Multimodal-AI Project Rules (GEMINI.md)
 # =====================================================================
 # Raw datasets & images (allow summary plots under outputs/**/*.png)
-data/
+/data/
 *.jpg
 *.jpeg
 *.JPG
