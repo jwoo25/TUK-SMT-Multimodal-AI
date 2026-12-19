@@ -186,6 +186,9 @@ def test_degradation_deterministic_reproducibility(tmp_path: Path) -> None:
             elif deg_name == "illumination_shift":
                 assert not torch.equal(img_a0, clean_img0)
                 assert torch.equal(sen_a0, clean_sen0)
+            elif deg_name == "occlusion":
+                assert not torch.equal(img_a0, clean_img0)
+                assert torch.equal(sen_a0, clean_sen0)
             elif deg_name == "sensor_noise":
                 assert torch.equal(img_a0, clean_img0)
                 diffs = [
@@ -202,6 +205,28 @@ def test_degradation_deterministic_reproducibility(tmp_path: Path) -> None:
             elif deg_name == "sensor_full_dropout":
                 assert torch.equal(img_a0, clean_img0)
                 assert torch.all(sen_a0 == 0.0)
+
+    # Occlusion area ratio (~10%, ~25%, ~40%) and black vs mean fill verification
+    grad_img_arr = np.tile(np.linspace(20, 230, 224, dtype=np.uint8)[None, :, None], (224, 1, 3))
+    grad_pil = Image.fromarray(grad_img_arr, mode="RGB")
+    expected_ratios = {1: 0.10, 2: 0.25, 3: 0.40}
+    for sev, target_ratio in expected_ratios.items():
+        occ_black, meta_black = deg_mod.apply_image_degradation(
+            grad_pil, "occlusion", severity=sev, seed=42, sample_key="occ_sample_0", occlusion_fill="black"
+        )
+        assert meta_black["target_area_ratio"] == pytest.approx(target_ratio)
+        assert meta_black["actual_area_ratio"] == pytest.approx(target_ratio, abs=0.015)
+        x0, y0, pw, ph = meta_black["bbox"]
+        occ_black_arr = np.asarray(occ_black)
+        assert np.all(occ_black_arr[y0 : y0 + ph, x0 : x0 + pw] == 0)
+
+        occ_mean, meta_mean = deg_mod.apply_image_degradation(
+            grad_pil, "occlusion", severity=sev, seed=42, sample_key="occ_sample_0", occlusion_fill="mean"
+        )
+        assert meta_mean["bbox"] == meta_black["bbox"]
+        expected_mean_rgb = np.rint(grad_img_arr.mean(axis=(0, 1))).astype(np.uint8)
+        occ_mean_arr = np.asarray(occ_mean)
+        assert np.all(occ_mean_arr[y0 : y0 + ph, x0 : x0 + pw] == expected_mean_rgb)
 
     # Explicit channel_dropout targeting named channels
     s_in = np.ones((5, 5), dtype=np.float32) * 2.5
@@ -378,11 +403,20 @@ def test_evaluate_robustness_and_fn_analysis_dry_run(tmp_path: Path) -> None:
     summary_csv = eval_out / "robustness_summary.csv"
     summary_json = eval_out / "robustness_summary.json"
     fn_csv = eval_out / "fn_analysis.csv"
-    assert summary_csv.exists() and summary_json.exists() and fn_csv.exists()
+    threshold_csv = eval_out / "threshold_analysis.csv"
+    fp_boundary_csv = eval_out / "fp_boundary_cases.csv"
+    assert (
+        summary_csv.exists()
+        and summary_json.exists()
+        and fn_csv.exists()
+        and threshold_csv.exists()
+        and fp_boundary_csv.exists()
+    )
 
     df_sum = pd.read_csv(summary_csv)
-    # 1 clean + 4 degradations * 2 severities + 1 sensor_full_dropout = 10 conditions
-    assert len(df_sum) == 10
+    # 1 clean + 5 degradations * 2 severities + 1 sensor_full_dropout = 12 conditions
+    assert len(df_sum) == 12
+    assert {"occlusion_s1", "occlusion_s2"}.issubset(set(df_sum["condition"].tolist()))
     expected_cols = {
         "condition",
         "degradation",
@@ -400,12 +434,25 @@ def test_evaluate_robustness_and_fn_analysis_dry_run(tmp_path: Path) -> None:
         "delta_g_v",
         "delta_g_s",
         "fn_count",
+        "fp_count",
     }
     assert expected_cols.issubset(set(df_sum.columns))
     clean_row = df_sum[df_sum["condition"] == "clean"].iloc[0]
     assert float(clean_row["delta_f1"]) == pytest.approx(0.0)
     assert float(clean_row["delta_g_v"]) == pytest.approx(0.0)
     assert float(clean_row["delta_g_s"]) == pytest.approx(0.0)
+    assert int(clean_row["fp_count"]) == 0
+
+    # threshold_analysis.csv must have 17 rows (0.10 to 0.90 step 0.05) with full schema
+    df_thr = pd.read_csv(threshold_csv)
+    assert len(df_thr) == 17
+    assert list(df_thr.columns) == eval_mod.THRESHOLD_ANALYSIS_COLUMNS
+    assert df_thr["threshold"].iloc[0] == pytest.approx(0.10)
+    assert df_thr["threshold"].iloc[-1] == pytest.approx(0.90)
+
+    # fp_boundary_cases.csv must preserve full header schema even when 0 cases
+    df_fpb = pd.read_csv(fp_boundary_csv)
+    assert list(df_fpb.columns) == eval_mod.FP_BOUNDARY_COLUMNS
 
     # All 6 defect test samples (out of 12 balanced samples) must be extracted into fn_analysis.csv
     df_fn = pd.read_csv(fn_csv)
@@ -445,19 +492,141 @@ def test_evaluate_robustness_and_fn_analysis_dry_run(tmp_path: Path) -> None:
         data_dir=data_dir,
         output_dir=tmp_path / "eval_mc_out",
         class_map_path=cmap_path,
-        degradations=["gaussian_blur", "sensor_full_dropout"],
+        degradations=["gaussian_blur", "occlusion", "sensor_full_dropout"],
         severities=[1],
         seed=42,
         batch_size=4,
         show_progress=False,
     )
-    assert len(mc_report["conditions"]) == 3
+    assert len(mc_report["conditions"]) == 4
     assert mc_report["fn_summary"]["total_fn"] == expected_defects
+    assert Path(mc_report["artifacts"]["threshold_analysis_csv"]).exists()
+    assert Path(mc_report["artifacts"]["fp_boundary_cases_csv"]).exists()
 
     # Standalone CLI --dry_run check
     cli_report = eval_mod.main(["--dry_run", "--output_dir", str(tmp_path / "eval_cli_dryrun")])
     assert Path(cli_report["artifacts"]["robustness_summary_csv"]).exists()
     assert Path(cli_report["artifacts"]["fn_analysis_csv"]).exists()
+    assert Path(cli_report["artifacts"]["threshold_analysis_csv"]).exists()
+    assert Path(cli_report["artifacts"]["fp_boundary_cases_csv"]).exists()
+
+
+def test_evaluate_occlusion_suite_threshold_and_fp_boundary_cases(tmp_path: Path) -> None:
+    seed_everything(42)
+    data_dir = build_synthetic_smt_dataset(tmp_path / "smt_data", n_train_pool=24, n_test=12, seq_len=5)
+    bundle = load_and_split_metadata(data_dir, seed=42, max_workers=2, show_progress=False)
+    expected_normals = sum(1 for r in bundle.test_records if r["binary_label"] == 0)
+
+    # Verify default full benchmark suite has 17 conditions (14 legacy + 3 occlusion)
+    full_specs = deg_mod.build_benchmark_suite()
+    cond_ids = [s.condition_id for s in full_specs]
+    assert len(full_specs) == 17
+    assert {"occlusion_s1", "occlusion_s2", "occlusion_s3"}.issubset(set(cond_ids))
+
+    # 1) Bias checkpoint toward class 1 (Defect) so all Normal samples become FPs
+    fp_ckpt_dir = tmp_path / "exp_fp_gated"
+    fp_ckpt = _make_dummy_checkpoint_with_fn(
+        ckpt_path=fp_ckpt_dir / "best_model.pt",
+        scaler_stats_path=fp_ckpt_dir / "scaler_stats.json",
+        sensor_mean=bundle.sensor_mean,
+        sensor_std=bundle.sensor_std,
+        task="binary",
+        num_classes=2,
+        fusion_mode="gated",
+        force_predict_class_zero=False,
+    )
+    ckpt_obj = torch.load(fp_ckpt, map_location="cpu", weights_only=False)
+    state = ckpt_obj["model_state_dict"]
+    cls_weight_key = sorted(
+        (k for k in state if k.startswith("classifier.") and k.endswith(".weight")),
+        key=lambda k: int(k.split(".")[1]),
+    )[-1]
+    cls_bias_key = cls_weight_key.replace(".weight", ".bias")
+    state[cls_weight_key].mul_(0.001)
+    state[cls_bias_key].zero_()
+    state[cls_bias_key][1] = 4.0  # p_defect ~ 0.982 -> all normal samples become FP
+    torch.save(ckpt_obj, fp_ckpt)
+
+    fp_eval_out = tmp_path / "eval_fp_out"
+    fp_report = eval_mod.run_comprehensive_evaluation(
+        checkpoint_path=fp_ckpt,
+        data_dir=data_dir,
+        output_dir=fp_eval_out,
+        degradations=["occlusion"],
+        severities=[1, 2, 3],
+        seed=42,
+        batch_size=4,
+        show_progress=False,
+    )
+    df_sum = pd.read_csv(fp_eval_out / "robustness_summary.csv")
+    assert list(df_sum["condition"]) == ["clean", "occlusion_s1", "occlusion_s2", "occlusion_s3"]
+    assert int(df_sum[df_sum["condition"] == "clean"].iloc[0]["fp_count"]) == expected_normals
+
+    df_fpb = pd.read_csv(fp_eval_out / "fp_boundary_cases.csv")
+    assert len(df_fpb) == expected_normals
+    assert (df_fpb["is_fp"] == True).all()  # noqa: E712
+    assert (df_fpb["case_type"] == "fp").all()
+    assert df_fpb["true_class_name"].str.startswith("정상").all()
+    assert (df_fpb["pred_prob_defect"] > 0.9).all()
+    assert (df_fpb["g_v"] > 0.0).all() and (df_fpb["g_v"] < 1.0).all()
+    assert (df_fpb["g_s"] > 0.0).all() and (df_fpb["g_s"] < 1.0).all()
+    assert fp_report["fp_boundary_summary"]["total_fp"] == expected_normals
+
+    # 2) Bias logits near 0 so all samples fall inside ambiguous boundary [0.40, 0.60]
+    bnd_ckpt_dir = tmp_path / "exp_bnd_gated"
+    bnd_ckpt = _make_dummy_checkpoint_with_fn(
+        ckpt_path=bnd_ckpt_dir / "best_model.pt",
+        scaler_stats_path=bnd_ckpt_dir / "scaler_stats.json",
+        sensor_mean=bundle.sensor_mean,
+        sensor_std=bundle.sensor_std,
+        task="binary",
+        num_classes=2,
+        fusion_mode="gated",
+        force_predict_class_zero=False,
+    )
+    bnd_obj = torch.load(bnd_ckpt, map_location="cpu", weights_only=False)
+    bnd_state = bnd_obj["model_state_dict"]
+    bnd_state[cls_weight_key].mul_(0.0001)
+    bnd_state[cls_bias_key].zero_()
+    bnd_state[cls_bias_key][1] = 0.05  # p_defect ~ 0.5125 -> boundary + FP for normals
+    torch.save(bnd_obj, bnd_ckpt)
+
+    bnd_eval_out = tmp_path / "eval_bnd_out"
+    eval_mod.run_comprehensive_evaluation(
+        checkpoint_path=bnd_ckpt,
+        data_dir=data_dir,
+        output_dir=bnd_eval_out,
+        degradations=["occlusion"],
+        severities=[1],
+        occlusion_fill="mean",
+        seed=42,
+        batch_size=4,
+        show_progress=False,
+    )
+    df_bnd = pd.read_csv(bnd_eval_out / "fp_boundary_cases.csv")
+    assert len(df_bnd) == len(bundle.test_records)
+    assert (df_bnd["is_boundary"] == True).all()  # noqa: E712
+    assert set(df_bnd["case_type"].tolist()) == {"fp_and_boundary", "boundary"}
+    assert ((df_bnd["pred_prob_defect"] >= 0.40) & (df_bnd["pred_prob_defect"] <= 0.60)).all()
+
+    # 3) Unit-check compute_threshold_analysis math & monotonicity
+    y_true_toy = np.array([0, 0, 0, 0, 1, 1, 1, 1], dtype=np.int64)
+    probs_toy = np.array([0.05, 0.25, 0.52, 0.78, 0.32, 0.55, 0.72, 0.95], dtype=np.float64)
+    thr_rows = eval_mod.compute_threshold_analysis(y_true_toy, probs_toy)
+    assert len(thr_rows) == 17
+    # At thr=0.50: pred=[0,0,1,1, 0,1,1,1] -> TP=3, FP=2, FN=1, TN=2 -> Prec=0.6, Rec=0.75, FPR=0.5
+    row_50 = next(r for r in thr_rows if r["threshold"] == 0.50)
+    assert row_50["tp"] == 3 and row_50["fp"] == 2 and row_50["fn"] == 1 and row_50["tn"] == 2
+    assert row_50["precision"] == pytest.approx(0.6)
+    assert row_50["recall"] == pytest.approx(0.75)
+    assert row_50["fpr"] == pytest.approx(0.5)
+    # Monotonicity as threshold increases
+    fps = [r["fp"] for r in thr_rows]
+    fns = [r["fn"] for r in thr_rows]
+    fprs = [r["fpr"] for r in thr_rows]
+    assert fps == sorted(fps, reverse=True)
+    assert fns == sorted(fns)
+    assert fprs == sorted(fprs, reverse=True)
 
 
 # =====================================================================

@@ -22,6 +22,9 @@ Design Guarantees (GEMINI.md compliant)
      * ``illumination_shift``: Factory lighting overexposure or blackout
        (severity 1: ``1.5x+15`` or ``0.55x``; severity 2: ``2.2x+35`` or ``0.30x``;
        severity 3: ``3.2x+65`` or ``0.12x``).
+     * ``occlusion``: Random rectangular masking (Random Erasing / Cutout with black or
+       image-mean patch) simulating occluded PCB components or fixtures
+       (severity 1: ~10% area; severity 2: ~25% area; severity 3: ~40% area).
    - **Sensor Degradations** (applied on Train-standardized ``(5, T)`` sensor arrays):
      * ``sensor_noise``: Severe additive Gaussian interference
        (``sigma = 0.5 / 1.5 / 3.0`` in standard-deviation units).
@@ -90,6 +93,7 @@ from src.data.indexing import (
 IMAGE_DEGRADATIONS: Tuple[str, ...] = (
     "gaussian_blur",
     "illumination_shift",
+    "occlusion",
 )
 
 SENSOR_DEGRADATIONS: Tuple[str, ...] = (
@@ -102,6 +106,7 @@ ALL_DEGRADATIONS: Tuple[str, ...] = IMAGE_DEGRADATIONS + SENSOR_DEGRADATIONS
 VALID_DEGRADATION_NAMES: Tuple[str, ...] = ("clean",) + ALL_DEGRADATIONS
 VALID_SEVERITIES: Tuple[int, ...] = (1, 2, 3)
 VALID_ILLUMINATION_MODES: Tuple[str, ...] = ("mixed", "overexposure", "underexposure")
+VALID_OCCLUSION_FILLS: Tuple[str, ...] = ("black", "mean")
 
 DEGRADATION_SEVERITY_PRESETS: Dict[str, Dict[int, Dict[str, Any]]] = {
     "gaussian_blur": {
@@ -127,6 +132,20 @@ DEGRADATION_SEVERITY_PRESETS: Dict[str, Dict[int, Dict[str, Any]]] = {
             "over_bias": 65.0,
             "under_gain": 0.12,
             "description": "Severe white-out (3.20x+65) / near blackout (0.12x)",
+        },
+    },
+    "occlusion": {
+        1: {
+            "area_ratio": 0.10,
+            "description": "Mild random rectangular occlusion (~10% image area)",
+        },
+        2: {
+            "area_ratio": 0.25,
+            "description": "Moderate random rectangular occlusion (~25% image area)",
+        },
+        3: {
+            "area_ratio": 0.40,
+            "description": "Severe random rectangular occlusion (~40% image area)",
         },
     },
     "sensor_noise": {
@@ -156,6 +175,7 @@ class DegradationSpec:
     seed: int = 42
     illumination_mode: str = "mixed"
     dropout_channels: Optional[Tuple[int, ...]] = None
+    occlusion_fill: str = "black"
 
     def __post_init__(self) -> None:
         validate_degradation_params(
@@ -163,6 +183,7 @@ class DegradationSpec:
             severity=self.severity,
             illumination_mode=self.illumination_mode,
             dropout_channels=self.dropout_channels,
+            occlusion_fill=self.occlusion_fill,
         )
 
     @property
@@ -221,6 +242,7 @@ def validate_degradation_params(
     severity: int,
     illumination_mode: str = "mixed",
     dropout_channels: Optional[Sequence[Union[int, str]]] = None,
+    occlusion_fill: str = "black",
 ) -> None:
     """Validate degradation name, severity level, and optional parameters."""
     if degradation not in VALID_DEGRADATION_NAMES:
@@ -241,6 +263,11 @@ def validate_degradation_params(
         raise ValueError(
             f"지원하지 않는 illumination_mode입니다: '{illumination_mode}'. "
             f"허용 값: {VALID_ILLUMINATION_MODES}"
+        )
+    if occlusion_fill not in VALID_OCCLUSION_FILLS:
+        raise ValueError(
+            f"지원하지 않는 occlusion_fill입니다: '{occlusion_fill}'. "
+            f"허용 값: {VALID_OCCLUSION_FILLS}"
         )
     if dropout_channels is not None:
         resolve_channel_indices(dropout_channels)
@@ -272,19 +299,21 @@ def apply_image_degradation(
     seed: int = 42,
     sample_key: Union[str, int] = 0,
     illumination_mode: str = "mixed",
+    occlusion_fill: str = "black",
 ) -> Tuple[Image.Image, Dict[str, Any]]:
     """Apply a deterministic vision degradation to an RGB ``PIL.Image`` and return metadata.
 
     Args:
         image: Input RGB ``PIL.Image`` (recommended: already resized to model ``image_size``).
-        degradation: One of ``"clean"``, ``"gaussian_blur"``, ``"illumination_shift"``
-            (sensor-only degradation names pass the image through unchanged).
+        degradation: One of ``"clean"``, ``"gaussian_blur"``, ``"illumination_shift"``,
+            ``"occlusion"`` (sensor-only degradation names pass the image through unchanged).
         severity: Degradation strength in ``{1, 2, 3}`` (or ``0`` for ``"clean"``).
         seed: Base deterministic seed (default ``42``).
         sample_key: Unique sample identifier (e.g., canonical ``record["id"]``) for
             order-independent per-sample reproducibility.
         illumination_mode: ``"mixed"`` (deterministic 50/50 overexposure/underexposure per
             sample), ``"overexposure"``, or ``"underexposure"``.
+        occlusion_fill: Patch fill mode for ``"occlusion"`` (``"black"`` or ``"mean"``).
 
     Returns:
         ``(degraded_rgb_image, metadata_dict)``
@@ -293,6 +322,7 @@ def apply_image_degradation(
         degradation=degradation,
         severity=severity,
         illumination_mode=illumination_mode,
+        occlusion_fill=occlusion_fill,
     )
     rgb = image.convert("RGB")
 
@@ -307,6 +337,47 @@ def apply_image_degradation(
             "severity": int(severity),
             "applied_to": "image",
             "radius": radius,
+        }
+
+    if degradation == "occlusion":
+        preset = DEGRADATION_SEVERITY_PRESETS["occlusion"][severity]
+        area_ratio = float(preset["area_ratio"])
+        rng = np.random.default_rng(
+            derive_sample_seed(seed, sample_key, "occlusion", severity)
+        )
+        arr = np.asarray(rgb, dtype=np.uint8).copy()
+        h, w = arr.shape[:2]
+        target_area = area_ratio * float(h * w)
+
+        # Sample patch aspect ratio (patch_h / patch_w) within feasible bounds so patch fits inside (h, w)
+        min_aspect = max(0.5, target_area / max(float(w * w), 1.0))
+        max_aspect = min(2.0, float(h * h) / max(target_area, 1.0))
+        if min_aspect <= max_aspect:
+            log_aspect = float(rng.uniform(np.log(min_aspect), np.log(max_aspect)))
+            aspect = float(np.exp(log_aspect))
+        else:
+            aspect = float(h) / max(float(w), 1.0)
+
+        patch_h = int(np.clip(round(np.sqrt(target_area * aspect)), 1, h))
+        patch_w = int(np.clip(round(target_area / max(patch_h, 1)), 1, w))
+        y0 = int(rng.integers(0, h - patch_h + 1))
+        x0 = int(rng.integers(0, w - patch_w + 1))
+
+        if occlusion_fill == "mean":
+            fill_val = np.rint(arr.mean(axis=(0, 1))).astype(np.uint8)
+        else:
+            fill_val = np.zeros(3, dtype=np.uint8)
+
+        arr[y0 : y0 + patch_h, x0 : x0 + patch_w, :] = fill_val
+        actual_ratio = float(patch_h * patch_w) / float(h * w)
+        return Image.fromarray(arr, mode="RGB"), {
+            "degradation": "occlusion",
+            "severity": int(severity),
+            "applied_to": "image",
+            "target_area_ratio": area_ratio,
+            "actual_area_ratio": round(actual_ratio, 6),
+            "bbox": [x0, y0, patch_w, patch_h],
+            "fill_mode": occlusion_fill,
         }
 
     # illumination_shift: overexposure (glare/white-out) or underexposure (dim/blackout)
@@ -348,6 +419,7 @@ def degrade_image(
     seed: int = 42,
     sample_key: Union[str, int] = 0,
     illumination_mode: str = "mixed",
+    occlusion_fill: str = "black",
 ) -> Image.Image:
     """Convenience wrapper returning only the deterministically degraded ``PIL.Image``."""
     out_img, _ = apply_image_degradation(
@@ -357,6 +429,7 @@ def degrade_image(
         seed=seed,
         sample_key=sample_key,
         illumination_mode=illumination_mode,
+        occlusion_fill=occlusion_fill,
     )
     return out_img
 
@@ -572,7 +645,7 @@ class DegradedSMTTestDataset(Dataset):
         sensor_mean: Train-only ``StandardScaler`` mean of shape ``(5,)``.
         sensor_std: Train-only ``StandardScaler`` std of shape ``(5,)``.
         degradation: One of ``"clean"``, ``"gaussian_blur"``, ``"illumination_shift"``,
-            ``"sensor_noise"``, ``"channel_dropout"``, ``"sensor_full_dropout"``.
+            ``"occlusion"``, ``"sensor_noise"``, ``"channel_dropout"``, ``"sensor_full_dropout"``.
         severity: Strength in ``{1, 2, 3}`` (``0`` for ``"clean"``).
         seed: Deterministic benchmark seed (default ``42``).
         task: ``"binary"`` or ``"multiclass"``.
@@ -581,11 +654,12 @@ class DegradedSMTTestDataset(Dataset):
         image_size: Square model input resolution (default ``224``).
         illumination_mode: ``"mixed"`` (default), ``"overexposure"``, or ``"underexposure"``.
         dropout_channels: Optional explicit channel indices/names for ``"channel_dropout"``.
+        occlusion_fill: Patch fill mode for ``"occlusion"`` (``"black"`` or ``"mean"``).
         imagenet_mean: RGB normalization mean.
         imagenet_std: RGB normalization std.
         sensor_features: Sensor channel names (length 5).
         return_index: If ``True``, returns ``(img, sensor, label, idx)`` for safe
-            sample-level alignment during FN error analysis.
+            sample-level alignment during FN/FP error analysis.
     """
 
     def __init__(
@@ -602,6 +676,7 @@ class DegradedSMTTestDataset(Dataset):
         image_size: int = 224,
         illumination_mode: str = "mixed",
         dropout_channels: Optional[Sequence[Union[int, str]]] = None,
+        occlusion_fill: str = "black",
         imagenet_mean: Sequence[float] = DEFAULT_IMAGENET_MEAN,
         imagenet_std: Sequence[float] = DEFAULT_IMAGENET_STD,
         sensor_features: Sequence[str] = SENSOR_FEATURES,
@@ -618,6 +693,7 @@ class DegradedSMTTestDataset(Dataset):
             dropout_channels=resolve_channel_indices(
                 dropout_channels, sensor_features=sensor_features
             ),
+            occlusion_fill=occlusion_fill,
         )
         self.records: List[Dict[str, Any]] = list(records)
         self.sensor_mean = np.asarray(sensor_mean, dtype=np.float32).reshape(-1, 1)
@@ -687,6 +763,7 @@ class DegradedSMTTestDataset(Dataset):
             seed=self.spec.seed,
             sample_key=sample_key,
             illumination_mode=self.spec.illumination_mode,
+            occlusion_fill=self.spec.occlusion_fill,
         )
 
     def get_degraded_sensor(self, idx: int) -> Tuple[np.ndarray, Dict[str, Any]]:
@@ -730,6 +807,7 @@ def build_benchmark_suite(
     include_clean: bool = True,
     illumination_mode: str = "mixed",
     dropout_channels: Optional[Sequence[Union[int, str]]] = None,
+    occlusion_fill: str = "black",
 ) -> List[DegradationSpec]:
     """Build an ordered list of ``DegradationSpec`` conditions for comprehensive evaluation.
 
@@ -767,6 +845,7 @@ def build_benchmark_suite(
                     seed=seed,
                     illumination_mode=illumination_mode,
                     dropout_channels=resolved_channels if deg == "channel_dropout" else None,
+                    occlusion_fill=occlusion_fill,
                 )
             )
     return specs
@@ -854,6 +933,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="illumination_shift 방향 모드 (기본: mixed)",
     )
     parser.add_argument(
+        "--occlusion_fill",
+        type=str,
+        choices=list(VALID_OCCLUSION_FILLS),
+        default="black",
+        help="occlusion 패치 채우기 방식 (black: 검은색 패치, mean: 이미지 평균값 패치, 기본: black)",
+    )
+    parser.add_argument(
         "--dropout_channels",
         type=str,
         nargs="+",
@@ -937,6 +1023,7 @@ def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
             image_size=int(args.image_size),
             illumination_mode=args.illumination_mode,
             dropout_channels=args.dropout_channels,
+            occlusion_fill=args.occlusion_fill,
         )
 
         # Determinism self-check on first sample
